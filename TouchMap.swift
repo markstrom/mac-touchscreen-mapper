@@ -39,8 +39,9 @@ var optProduct: Int? = nil
 var optListDisplays = false
 var optListDevices  = false
 var optStatus       = false
+var optProbeAccess  = false   // hidden: used by --status, see probeOwnAccess()
 
-let VERSION      = "1.1.0"
+let VERSION      = "1.1.1"
 let INSTALL_PATH = "/usr/local/bin/touchmap"
 let AGENT_LABEL  = "io.github.markstrom.touchmap"
 
@@ -87,6 +88,7 @@ while let a = argIt.next() {
     case "--list-displays": optListDisplays = true
     case "--list-devices":  optListDevices = true
     case "--status":        optStatus = true
+    case "--probe-access":  optProbeAccess = true
     case "--version":       print("touchmap \(VERSION)"); exit(0)
     case "-h", "--help":
         print("""
@@ -293,6 +295,60 @@ func runningPIDs() -> [Int32] {
         .split(separator: "\n").compactMap { Int32($0) }.filter { $0 != me }
 }
 
+// ── Permission probe ─────────────────────────────────────────────────────────
+// TCC does not judge a command-line tool by itself. It judges the tool's
+// *responsible process*: run from Terminal that is Terminal, so
+// IOHIDCheckAccess and AXIsProcessTrusted answer for Terminal's grants, not for
+// /usr/local/bin/touchmap's. --status therefore reported "NOT granted" to people
+// who had granted both permissions correctly (issue #12), while the agent, which
+// launchd starts as its own responsible process, worked fine.
+//
+// So --status does not ask about itself. It re-runs this binary with
+// responsibility disclaimed, which makes the child its own responsible process
+// exactly as under launchd, and reports the child's answer.
+if optProbeAccess {
+    print(IOHIDCheckAccess(kIOHIDRequestTypeListenEvent) == kIOHIDAccessTypeGranted ? 1 : 0)
+    print(AXIsProcessTrusted() ? 1 : 0)
+    exit(0)
+}
+
+/// (inputMonitoring, accessibility) as TCC sees them for `path` itself, or nil if
+/// that could not be determined. responsibility_spawnattrs_setdisclaim is private
+/// but long-standing; Chromium, LLDB and Qt Creator use it for the same reason.
+func probeOwnAccess(path: String) -> (Bool, Bool)? {
+    typealias Disclaim = @convention(c) (UnsafeMutablePointer<posix_spawnattr_t?>, Int32) -> Int32
+    guard let sym = dlsym(UnsafeMutableRawPointer(bitPattern: -2), // RTLD_DEFAULT
+                          "responsibility_spawnattrs_setdisclaim") else { return nil }
+    let disclaim = unsafeBitCast(sym, to: Disclaim.self)
+
+    var attr: posix_spawnattr_t? = nil
+    posix_spawnattr_init(&attr)
+    defer { posix_spawnattr_destroy(&attr) }
+    guard disclaim(&attr, 1) == 0 else { return nil }
+
+    var fds: [Int32] = [0, 0]
+    guard pipe(&fds) == 0 else { return nil }
+    var actions: posix_spawn_file_actions_t? = nil
+    posix_spawn_file_actions_init(&actions)
+    defer { posix_spawn_file_actions_destroy(&actions) }
+    posix_spawn_file_actions_adddup2(&actions, fds[1], STDOUT_FILENO)
+    posix_spawn_file_actions_addclose(&actions, fds[0])
+
+    var pid: pid_t = 0
+    let argv: [UnsafeMutablePointer<CChar>?] = [strdup(path), strdup("--probe-access"), nil]
+    defer { argv.forEach { free($0) } }
+    let rc = posix_spawn(&pid, path, &actions, &attr, argv, environ)
+    close(fds[1])
+    guard rc == 0 else { close(fds[0]); return nil }
+
+    let out = FileHandle(fileDescriptor: fds[0], closeOnDealloc: true).readDataToEndOfFile()
+    var status: Int32 = 0
+    waitpid(pid, &status, 0)
+    let lines = String(decoding: out, as: UTF8.self).split(separator: "\n")
+    guard lines.count == 2 else { return nil }
+    return (lines[0] == "1", lines[1] == "1")
+}
+
 if optStatus {
     let green = "\u{1B}[32m", red = "\u{1B}[31m", yellow = "\u{1B}[33m", off = "\u{1B}[0m"
     func ok(_ s: String)   { log("  \(green)ok\(off)   \(s)") }
@@ -334,7 +390,19 @@ if optStatus {
         warn("permissions are per-binary — run '\(INSTALL_PATH) --status' for the real answer.")
     }
 
-    if IOHIDCheckAccess(kIOHIDRequestTypeListenEvent) == kIOHIDAccessTypeGranted {
+    let access: (Bool, Bool)
+    if let probed = probeOwnAccess(path: selfPath) {
+        access = probed
+    } else {
+        // Fall back to asking in-process. From Terminal this answers for
+        // Terminal, so say so rather than present it as the binary's answer.
+        access = (IOHIDCheckAccess(kIOHIDRequestTypeListenEvent) == kIOHIDAccessTypeGranted,
+                  AXIsProcessTrusted())
+        warn("could not check the binary on its own; the answers below may be")
+        warn("those of the app you ran this from (Terminal), not of touchmap.")
+    }
+
+    if access.0 {
         ok("Input Monitoring granted — can read the panel")
     } else {
         bad("Input Monitoring NOT granted — the panel cannot be read")
@@ -342,7 +410,7 @@ if optStatus {
         log("       then add \(INSTALL_PATH)")
     }
 
-    if AXIsProcessTrusted() {
+    if access.1 {
         ok("Accessibility granted — can move the cursor and click")
     } else {
         bad("Accessibility NOT granted — clicks go nowhere")

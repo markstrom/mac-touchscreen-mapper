@@ -306,7 +306,13 @@ Two independent grants, both keyed to the binary:
 | `kTCCServiceListenEvent` | Input Monitoring | Opening and seizing the device | `IOHIDCheckAccess(kIOHIDRequestTypeListenEvent)` |
 | `kTCCServicePostEvent` | Accessibility | Posting mouse events | `AXIsProcessTrusted()` |
 
-`touchmap --status` calls both directly rather than inferring from symptoms.
+`touchmap --status` calls both directly rather than inferring from symptoms — but
+not in its own process. Because of the responsible-process rule below, an
+in-process check run from Terminal answers for Terminal. `--status` therefore
+re-spawns the binary with `--probe-access` and `responsibility_spawnattrs_setdisclaim`
+(private, in libsystem), so the child is its own responsible process just as under
+launchd, and reports the child's answer. Before 1.1.1 it asked in-process and told
+people with correct grants that both were missing (issue #12).
 
 **Grants follow the responsible process.** Launched from Terminal, the tool
 inherits Terminal's grants — which is why everything works interactively and then
